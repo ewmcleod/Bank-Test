@@ -1,0 +1,203 @@
+name: Renovate
+
+# Self-hosted Renovate run (repo config lives in .github/renovate.json5).
+# Authenticates to cgr.dev with the same OIDC identity Digestabot uses, so no
+# static pull-token secrets are needed.
+#
+# PRs opened with GITHUB_TOKEN don't trigger other workflows, so the
+# chainctl images diff enrichment runs inline here (like digestabot.yml)
+# rather than via dependabot-image-diff.yml. Because Renovate rewrites its PR
+# bodies on every run, the diff is posted as a single sticky PR comment.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Every day at 00:00 UTC
+    - cron: "0 0 * * *"
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    name: Renovate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: write # to push branches
+      pull-requests: write # to open PRs and post diff comments
+      issues: write # labels / PR comments
+      id-token: write # OIDC token for setup-chainctl
+
+    steps:
+    - name: Check required configuration
+      id: check-config
+      run: |
+        if [ -z "${{ vars.CHAINGUARD_IDENTITY }}" ]; then
+          echo "CHAINGUARD_IDENTITY not configured — skipping Chainguard auth."
+          echo "skip=true" >> $GITHUB_OUTPUT
+        else
+          echo "skip=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Setup chainctl
+      if: steps.check-config.outputs.skip == 'false'
+      uses: chainguard-dev/setup-chainctl@f52718d822dc73d21a04ef2082822c4a203163b3 # v0.2.2
+      with:
+        identity: ${{ vars.CHAINGUARD_IDENTITY }}
+
+    # Renovate can't use docker credential helpers, so hand it a short-lived
+    # registry token via hostRules.
+    - name: Configure cgr.dev credentials for Renovate
+      if: steps.check-config.outputs.skip == 'false'
+      run: |
+        token=$(chainctl auth token --audience cgr.dev)
+        echo "::add-mask::${token}"
+        host_rules=$(jq -cn --arg p "$token" '[{matchHost: "cgr.dev", hostType: "docker", username: "_token", password: $p}]')
+        echo "RENOVATE_HOST_RULES=${host_rules}" >> "$GITHUB_ENV"
+
+    - name: Run Renovate
+      uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
+      env:
+        RENOVATE_REPOSITORIES: ${{ github.repository }}
+        RENOVATE_ONBOARDING: "false"
+        RENOVATE_REQUIRE_CONFIG: required
+        LOG_LEVEL: info
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Install grype
+      if: steps.check-config.outputs.skip == 'false'
+      env:
+        GRYPE_VERSION: v0.112.0
+        GRYPE_SHA256: acb14a030010fe9bdb9594b4ae108d9d14ef2f926d936aa0916dc62c89c058ea
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -sSfL -o grype.tar.gz \
+          "https://github.com/anchore/grype/releases/download/${GRYPE_VERSION}/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz"
+        echo "${GRYPE_SHA256}  grype.tar.gz" | sha256sum --check
+        tar -xzf grype.tar.gz -C /usr/local/bin grype
+
+    - name: Post chainctl images diff on open Renovate PRs
+      if: steps.check-config.outputs.skip == 'false'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        REPO: ${{ github.repository }}
+      run: |
+        marker='<!-- renovate-chainctl-images-diff -->'
+
+        prs=$(gh pr list --repo "$REPO" --state open \
+          --json number,headRefName \
+          --jq '.[] | select(.headRefName | startswith("renovate/update-digests/")) | .number')
+
+        for pr in $prs; do
+          echo "::group::PR #${pr}"
+          files_json=$(gh api "repos/${REPO}/pulls/${pr}/files" --paginate)
+
+          # Build [{file, image, digest, updated_digest}] from removed/added
+          # image@sha256 lines, paired by image:tag.
+          updates='[]'
+          while read -r file_entry; do
+            filename=$(jq -r '.filename' <<<"$file_entry")
+            patch=$(jq -r '.patch // ""' <<<"$file_entry")
+            [ -z "$patch" ] && continue
+            mapfile -t removed < <(grep -E '^-[^-].*@sha256:[a-f0-9]+' <<<"$patch" | grep -oE '[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]+' || true)
+            mapfile -t added   < <(grep -E '^\+[^+].*@sha256:[a-f0-9]+' <<<"$patch" | grep -oE '[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]+' || true)
+            for old_ref in "${removed[@]}"; do
+              for new_ref in "${added[@]}"; do
+                if [ "${old_ref%@*}" = "${new_ref%@*}" ] && [ "${old_ref##*@}" != "${new_ref##*@}" ]; then
+                  updates=$(jq -c --arg file "$filename" --arg image "${old_ref%@*}" \
+                    --arg digest "${old_ref##*@}" --arg updated_digest "${new_ref##*@}" \
+                    '. += [{file: $file, image: $image, digest: $digest, updated_digest: $updated_digest}] | unique' <<<"$updates")
+                  break
+                fi
+              done
+            done
+          done < <(jq -c '.[]' <<<"$files_json")
+
+          if [ "$(jq 'length' <<<"$updates")" = "0" ]; then
+            echo "No digest updates found"
+            echo "::endgroup::"
+            continue
+          fi
+
+          body_file=$(mktemp)
+          {
+            echo "$marker"
+            echo "## chainctl images diff"
+            echo ""
+          } > "$body_file"
+
+          while read -r item; do
+            image_name=$(jq -r '.image' <<<"$item")
+            old_digest=$(jq -r '.digest' <<<"$item")
+            new_digest=$(jq -r '.updated_digest' <<<"$item")
+            {
+              echo "### ${image_name}"
+              echo ""
+              echo "|      | Digest |"
+              echo "| ---- | ------ |"
+              echo "| From | \`${old_digest}\` |"
+              echo "| To   | \`${new_digest}\` |"
+              echo ""
+            } >> "$body_file"
+
+            echo "Computing diff for ${image_name}@${new_digest}"
+            if ! diff=$(chainctl images diff "${image_name}@${old_digest}" "${image_name}@${new_digest}" -o json 2>/tmp/chainctl-diff.log); then
+              {
+                echo "> :warning: \`chainctl images diff\` failed for this image."
+                echo ""
+                echo "<details><summary>Error</summary>"
+                echo ""
+                echo '```'
+                cat /tmp/chainctl-diff.log
+                echo '```'
+                echo ""
+                echo "</details>"
+                echo ""
+              } >> "$body_file"
+              continue
+            fi
+
+            # Filter packages to pkg:apk/ refs to avoid duplicate CPE entries.
+            jq -r '
+              def apk(f): map(select(f | startswith("pkg:apk/")));
+              def section(title; hdr; rows):
+                "#### \(title)\n" +
+                (if (rows | length) > 0 then hdr + "\n" + (rows | join("\n")) else "None" end) + "\n";
+              "<details>\n",
+              section("Vulnerabilities Added"; "| Id | Severity |\n| -- | -------- |";
+                (.vulnerabilities.added // []) | map("| \(.id) | \(.severity) |")),
+              section("Vulnerabilities Removed"; "| Id | Severity |\n| -- | -------- |";
+                (.vulnerabilities.removed // []) | map("| \(.id) | \(.severity) |")),
+              section("Packages Added"; "| Name | Version | Reference |\n| ---- | ------- | --------- |";
+                (.packages.added // []) | apk(.reference) | map("| \(.name) | \(.version) | \(.reference) |")),
+              section("Packages Removed"; "| Name | Version | Reference |\n| ---- | ------- | --------- |";
+                (.packages.removed // []) | apk(.reference) | map("| \(.name) | \(.version) | \(.reference) |")),
+              section("Packages Changed"; "| Name | Previous Version | Current Version |\n| ---- | ---------------- | --------------- |";
+                (.packages.changed // []) | apk(.current.reference) | map("| \(.name) | \(.previous.version) | \(.current.version) |")),
+              "</details>\n"
+            ' <<<"$diff" >> "$body_file"
+          done < <(jq -c '.[]' <<<"$updates")
+
+          # GitHub comments are capped at 65,536 characters.
+          if [[ $(wc -c < "$body_file") -gt 65000 ]]; then
+            truncated=$(mktemp)
+            head -c 65000 "$body_file" > "$truncated"
+            printf '\n\n> :warning: Truncated to fit the 65,536 character limit. See workflow logs for the full diff.\n' >> "$truncated"
+            body_file="$truncated"
+          fi
+
+          # Upsert a single sticky comment identified by the marker.
+          comment_id=$(gh api "repos/${REPO}/issues/${pr}/comments" --paginate \
+            --jq ".[] | select(.body | startswith(\"${marker}\")) | .id" | head -n1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${comment_id}" -F body=@"$body_file" > /dev/null
+          else
+            gh api -X POST "repos/${REPO}/issues/${pr}/comments" -F body=@"$body_file" > /dev/null
+          fi
+          echo "::endgroup::"
+        done

@@ -1,0 +1,27 @@
+{
+  // Renovate repository config. Runs self-hosted from
+  // .github/workflows/renovate.yml (no Mend app required), alongside
+  // Dependabot and Digestabot so their PRs can be compared side by side.
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+
+  // Only manage the Dockerfile base images, same scope as Dependabot/Digestabot.
+  enabledManagers: ['dockerfile'],
+
+  // Keep the @sha256 digests pinned and update them as new builds land.
+  pinDigests: true,
+
+  dependencyDashboard: { enabled: false },
+  prConcurrentLimit: 5,
+  prHourlyLimit: 0,
+
+  labels: ['automated pr', 'kind/cleanup', 'release-note-none'],
+
+  // Match Dependabot's "chore(deps): ..." commit messages.
+  semanticCommits: 'enabled',
+  semanticCommitType: 'chore',
+  semanticCommitScope: 'deps',
+
+  // Deterministic branch namespace, separate from dependabot/ and digestabot/.
+  branchPrefix: 'renovate/update-digests/',
+}
